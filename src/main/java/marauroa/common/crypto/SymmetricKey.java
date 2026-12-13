@@ -4,7 +4,7 @@ import java.security.GeneralSecurityException;
 import java.util.Arrays;
 
 import javax.crypto.Cipher;
-import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
@@ -34,8 +34,8 @@ public class SymmetricKey {
 	 */
     public byte[] encrypt(byte[] initialisationVector, byte[] data) throws GeneralSecurityException {
         SecretKeySpec skeySpec = new SecretKeySpec(key, "AES");
-        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
-        cipher.init(Cipher.ENCRYPT_MODE, skeySpec, new IvParameterSpec(initialisationVector));
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, skeySpec, new GCMParameterSpec(128, initialisationVector));
         byte[] encrypted = cipher.doFinal(data);
         return encrypted;
     }
@@ -50,8 +50,8 @@ public class SymmetricKey {
 	 */
     public byte[] decrypt(byte[] initialisationVector, byte[] encrypted) throws GeneralSecurityException {
         SecretKeySpec skeySpec = new SecretKeySpec(key, "AES");
-        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
-        cipher.init(Cipher.DECRYPT_MODE, skeySpec, new IvParameterSpec(initialisationVector));
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, skeySpec, new GCMParameterSpec(128, initialisationVector));
         byte[] decrypted = cipher.doFinal(encrypted);
         return decrypted;
     }

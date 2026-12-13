@@ -11,6 +11,7 @@
 
 import { RPZone } from "./RPZone";
 import { marauroa } from "./Marauroa";
+import { defineDataProperty, isSafeMapName } from "./DataProperty";
 
 /**
  * base class for RPObjects
@@ -37,11 +38,14 @@ export class RPObject {
 	}
 
 	set(key: string, value: object) {
-		this[key] = value;
+		defineDataProperty(this, key, value);
 	}
 
 	setMapEntry(map: string, key: string, value: object) {
-		this[map][key] = value;
+		if (!isSafeMapName(map)) {
+			return;
+		}
+		defineDataProperty(this[map], key, value);
 	}
 
 	unset(key: string) {
@@ -49,6 +53,9 @@ export class RPObject {
 	}
 
 	unsetMapEntry(map: string, key: string) {
+		if (!isSafeMapName(map)) {
+			return;
+		}
 		delete this[map][key];
 	}
 

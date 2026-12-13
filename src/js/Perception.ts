@@ -12,6 +12,7 @@
 
 import { marauroa } from "./Marauroa";
 import { MarauroaUtils } from "./MarauroaUtils";
+import { defineDataProperty, isSafeMapName } from "./DataProperty";
 
 /**
  * The PerceptionListener interface provides methods that are called while
@@ -358,7 +359,7 @@ export class PerceptionHandler {
 			if (diff["a"].hasOwnProperty(i)) {
 				if (typeof(object.set) === "undefined") {
 					console.warn("Object missing set(key, value)-function", object, diff["a"]);
-					object[i] = diff["a"][i];
+					defineDataProperty(object, i, diff["a"][i]);
 				} else {
 					object.set(i, diff["a"][i]);
 				}
@@ -368,9 +369,9 @@ export class PerceptionHandler {
 		// maps
 		if (typeof(diff["m"]) !== "undefined") {
 			for (var i in diff["m"]) {
-				if (diff["m"].hasOwnProperty(i)) {
+				if (isSafeMapName(i) && diff["m"].hasOwnProperty(i)) {
 					if (typeof(object[i]) === "undefined") {
-						object[i] = {};
+						defineDataProperty(object, i, {});
 					}
 					for (var j in diff["m"][i]["a"]) {
 						if (j !== "zoneid" && j !== "id" && diff["m"][i]["a"].hasOwnProperty(j)) {
@@ -384,10 +385,10 @@ export class PerceptionHandler {
 		// slots
 		if (typeof(diff["s"]) !== "undefined") {
 			for (var i in diff["s"]) {
-				if (diff["s"].hasOwnProperty(i)) {
+				if (isSafeMapName(i) && diff["s"].hasOwnProperty(i)) {
 					// add slot itself, it it does not exist
 					if (typeof(object[i]) === "undefined") {
-						object[i] = object.createSlot(i);
+						defineDataProperty(object, i, object.createSlot(i));
 					}
 					// for all slot members
 					for (var j in diff["s"][i]) {

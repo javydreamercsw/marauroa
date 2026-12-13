@@ -102,6 +102,15 @@
                             </arguments>
                         </configuration>
                     </execution>
+                    <execution>
+                        <id>test-javascript</id>
+                        <phase>process-test-classes</phase>
+                        <goals><goal>exec</goal></goals>
+                        <configuration>
+                            <executable>npm</executable>
+                            <arguments><argument>test</argument></arguments>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
             <plugin>
