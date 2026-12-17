@@ -225,7 +225,7 @@ public final class H2MigrationManifest {
                 throw new AssertionError("Sequence / identity state mismatches after migration: "
                         + seqMismatches);
             }
-            if (identityBases.isEmpty() && !idMismatches.isEmpty()) {
+            if (identityBases.isEmpty()) {
                 throw new AssertionError(
                         "No identity columns found in migrated DB — sequence state cannot be verified");
             }
