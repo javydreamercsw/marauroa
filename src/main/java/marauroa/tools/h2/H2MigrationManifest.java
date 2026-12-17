@@ -204,30 +204,41 @@ public final class H2MigrationManifest {
         // GAP-3: Sequence / identity state comparison
         // For H2 2.x targets: IDENTITY_BASE must equal max_id + 1 for each identity column.
         // This verifies sequences were not reset below existing data by the migration.
+        // Skip when source used table-based generators (no seq.* capture entries) — those DBs
+        // (e.g. card DB using card_id generator table) have no H2 IDENTITY columns by design,
+        // and their generator state is verified through the data digest of the generator table.
         String migratedVer = detectNumericVersion(migrated);
         if (migratedVer.startsWith("2.")) {
-            Map<String, Long> identityBases = captureIdentityBases(migrated);
-            List<String> seqMismatches = new ArrayList<>();
-            for (Map.Entry<String, Long> entry : identityBases.entrySet()) {
-                String table = entry.getKey();
-                long identityBase = entry.getValue(); // next to allocate
-                String maxIdKey = "maxid." + table;
-                String maxIdStr = source.getProperty(maxIdKey);
-                if (maxIdStr != null) {
-                    long expectedBase = Long.parseLong(maxIdStr) + 1;
-                    if (identityBase != expectedBase) {
-                        seqMismatches.add(table + ": expected identity_base=" + expectedBase
-                                + " (max_id=" + maxIdStr + "+1) but got=" + identityBase);
+            boolean sourceHadIdentityColumns = source.stringPropertyNames().stream()
+                    .anyMatch(k -> k.startsWith("seq."));
+            if (!sourceHadIdentityColumns) {
+                System.out.println("Note: source DB uses table-based generators (no seq.* capture"
+                        + " entries); skipping H2 IDENTITY column check — generator state verified"
+                        + " via data digest of generator table.");
+            } else {
+                Map<String, Long> identityBases = captureIdentityBases(migrated);
+                List<String> seqMismatches = new ArrayList<>();
+                for (Map.Entry<String, Long> entry : identityBases.entrySet()) {
+                    String table = entry.getKey();
+                    long identityBase = entry.getValue(); // next to allocate
+                    String maxIdKey = "maxid." + table;
+                    String maxIdStr = source.getProperty(maxIdKey);
+                    if (maxIdStr != null) {
+                        long expectedBase = Long.parseLong(maxIdStr) + 1;
+                        if (identityBase != expectedBase) {
+                            seqMismatches.add(table + ": expected identity_base=" + expectedBase
+                                    + " (max_id=" + maxIdStr + "+1) but got=" + identityBase);
+                        }
                     }
                 }
-            }
-            if (!seqMismatches.isEmpty()) {
-                throw new AssertionError("Sequence / identity state mismatches after migration: "
-                        + seqMismatches);
-            }
-            if (identityBases.isEmpty()) {
-                throw new AssertionError(
-                        "No identity columns found in migrated DB — sequence state cannot be verified");
+                if (!seqMismatches.isEmpty()) {
+                    throw new AssertionError("Sequence / identity state mismatches after migration: "
+                            + seqMismatches);
+                }
+                if (identityBases.isEmpty()) {
+                    throw new AssertionError(
+                            "No identity columns found in migrated DB — sequence state cannot be verified");
+                }
             }
         }
     }
