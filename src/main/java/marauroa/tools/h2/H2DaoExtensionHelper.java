@@ -87,7 +87,7 @@ public final class H2DaoExtensionHelper {
         Class.forName("org.h2.Driver");
         String urlBase = dbFile.toString().substring(0, dbFile.toString().length() - 6);
         try (java.sql.Connection probe = java.sql.DriverManager.getConnection(
-                "jdbc:h2:file:" + urlBase + ";MODE=MySQL;DB_CLOSE_ON_EXIT=FALSE", user, password)) {
+                "jdbc:h2:file:" + urlBase + ";DB_CLOSE_ON_EXIT=FALSE", user, password)) {
             String actualVersion = H2MigrationManifest.detectNumericVersion(probe);
             if (!actualVersion.equals(expectedVersion)) {
                 System.err.println("ERROR: Driver version mismatch: expected=" + expectedVersion
@@ -104,7 +104,7 @@ public final class H2DaoExtensionHelper {
         configuration.clear();
         configuration.set("database_adapter", "marauroa.server.db.adapter.H2DatabaseAdapter");
         configuration.set("jdbc_class", "org.h2.Driver");
-        configuration.set("jdbc_url", "jdbc:h2:file:" + urlBase + ";MODE=MySQL");
+        configuration.set("jdbc_url", "jdbc:h2:file:" + urlBase);
         configuration.set("jdbc_user", user);
         configuration.set("jdbc_pwd", password);
         configuration.set("count", "1");
