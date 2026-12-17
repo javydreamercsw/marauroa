@@ -10,6 +10,8 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeNotNull;
 
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.StringReader;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -232,6 +234,38 @@ public class H2LegacyMigrationTest {
                 Files.size(targetFile) == Files.size(fixtureSource)
                         && sha256(targetFile).equals(originalHash));
 
+        // --- GAP-1: specific value assertions via child JVM query ---
+        // Verify RPObject id=1: protocol=35, 58 raw bytes
+        // Verify RPObject id=2: protocol=35, 348 raw bytes
+        H2MigrationProcess.Result queryResult = H2MigrationProcess.runQuery(
+                newH2Jar, targetFile, NEW_VERSION, JDBC_USER, JDBC_PASSWORD,
+                "SELECT OBJECT_ID, PROTOCOL_VERSION, LENGTH(DATA) FROM RPOBJECT ORDER BY OBJECT_ID");
+        assertTrue("RPOBJECT query must succeed: " + queryResult, queryResult.succeeded());
+        String[] rpRows = queryResult.stdout.trim().split("\n");
+        assertEquals("RPOBJECT must have exactly 2 rows", 2, rpRows.length);
+        // Row 1: id=1, protocol=35, 58 bytes
+        String[] row1 = rpRows[0].trim().split("\t");
+        assertEquals("RPObject 1: id must be 1", "1", row1[0]);
+        assertEquals("RPObject 1: protocol_version must be 35", "35", row1[1]);
+        assertEquals("RPObject 1: compressed data must be 58 bytes", "58", row1[2]);
+        // Row 2: id=2, protocol=35, 348 bytes
+        String[] row2 = rpRows[1].trim().split("\t");
+        assertEquals("RPObject 2: id must be 2", "2", row2[0]);
+        assertEquals("RPObject 2: protocol_version must be 35", "35", row2[1]);
+        assertEquals("RPObject 2: compressed data must be 348 bytes", "348", row2[2]);
+
+        // Verify account statuses are preserved including ban reason (no trimming)
+        H2MigrationProcess.Result banQuery = H2MigrationProcess.runQuery(
+                newH2Jar, targetFile, NEW_VERSION, JDBC_USER, JDBC_PASSWORD,
+                "SELECT ab.REASON FROM ACCOUNTBAN ab"
+                + " JOIN ACCOUNT a ON a.ID=ab.PLAYER_ID"
+                + " WHERE a.USERNAME='legacy-banned'");
+        assertTrue("ACCOUNTBAN query must succeed: " + banQuery, banQuery.succeeded());
+        // Strip only the trailing newline — the value itself has leading/trailing spaces
+        String banReason = banQuery.stdout.replaceAll("\\r?\\n$", "");
+        assertEquals("Ban reason must preserve leading/trailing spaces",
+                "  ban reason with spaces  ", banReason);
+
         System.out.println("fullExportImportPreservesLogicalState: PASSED");
         System.out.println("  Source: " + fixtureSource + " (" + Files.size(fixtureSource) + " bytes)");
         System.out.println("  Target: " + targetFile + " (" + Files.size(targetFile) + " bytes)");
@@ -275,6 +309,107 @@ public class H2LegacyMigrationTest {
         long bytesAfter = Files.size(fixtureSource);
         assertEquals("Source hash must be unchanged", hashBefore, hashAfter);
         assertEquals("Source size must be unchanged", bytesBefore, bytesAfter);
+    }
+
+    // ---- GAP-4: nonexistent output parent rejected ----
+
+    @Test
+    public void exportRejectsNonexistentOutputParent() throws Exception {
+        // The output dir's parent must exist. Use a path whose grandparent exists but parent does not.
+        Path nonExistentParent = tmp.getRoot().toPath()
+                .resolve("does-not-exist").resolve("output-dir");
+        // nonExistentParent.getParent() ("does-not-exist") does not exist
+        H2MigrationProcess.Result result = H2MigrationProcess.runExport(
+                oldH2Jar, fixtureSource, nonExistentParent, OLD_VERSION, JDBC_USER, JDBC_PASSWORD);
+        assertFalse("Export must fail when output parent directory does not exist: " + result,
+                result.succeeded());
+        // Also verify no partial output was created
+        assertFalse("No output directory should have been created",
+                Files.exists(nonExistentParent));
+    }
+
+    // ---- GAP-5: corrupt manifest rejected ----
+
+    @Test
+    public void importRejectsCorruptManifest() throws Exception {
+        // First do a valid export
+        Path exportDir = tmp.newFolder("corrupt-manifest-export").toPath();
+        H2MigrationProcess.Result exportResult = H2MigrationProcess.runExport(
+                oldH2Jar, fixtureSource, exportDir, OLD_VERSION, JDBC_USER, JDBC_PASSWORD);
+        assertTrue("Export must succeed: " + exportResult, exportResult.succeeded());
+
+        // Overwrite source-manifest.properties with complete=true but a stale (wrong) script hash
+        Path manifestFile = exportDir.resolve(H2LegacyMigration.SOURCE_MANIFEST);
+        java.util.Properties corruptManifest = new java.util.Properties();
+        try (java.io.InputStream in = Files.newInputStream(manifestFile)) {
+            corruptManifest.load(in);
+        }
+        corruptManifest.setProperty("script.sha256", "0000000000000000000000000000000000000000000000000000000000000000");
+        corruptManifest.setProperty("complete", "true");
+        try (java.io.OutputStream out = Files.newOutputStream(manifestFile)) {
+            corruptManifest.store(out, "Corrupt manifest for test");
+        }
+
+        Path targetFile = tmp.newFolder("corrupt-manifest-target").toPath().resolve("migrated.mv.db");
+        H2MigrationProcess.Result importResult = H2MigrationProcess.runImport(
+                newH2Jar, exportDir, targetFile, NEW_VERSION, JDBC_USER, JDBC_PASSWORD);
+        assertFalse("Import must fail when manifest has stale (wrong) hash: " + importResult,
+                importResult.succeeded());
+        assertFalse("Target must not be created for corrupt manifest",
+                Files.exists(targetFile));
+    }
+
+    // ---- GAP-2: DAO-layer post-migration ID allocation ----
+
+    @Test
+    public void daoInsertAfterMigrationAllocatesNonCollidingIds() throws Exception {
+        // Step 1: Export
+        Path exportDir = tmp.newFolder("dao-ext-export").toPath();
+        H2MigrationProcess.Result exportResult = H2MigrationProcess.runExport(
+                oldH2Jar, fixtureSource, exportDir, OLD_VERSION, JDBC_USER, JDBC_PASSWORD);
+        assertTrue("Export must succeed: " + exportResult, exportResult.succeeded());
+
+        // Load the max IDs from the manifest
+        java.util.Properties manifest = new java.util.Properties();
+        try (java.io.InputStream in = Files.newInputStream(
+                exportDir.resolve(H2LegacyMigration.SOURCE_MANIFEST))) {
+            manifest.load(in);
+        }
+        long maxAccountId = Long.parseLong(manifest.getProperty("capture.maxid.ACCOUNT", "0"));
+        long maxObjectId = Long.parseLong(manifest.getProperty("capture.maxid.RPOBJECT", "0"));
+        assertTrue("Source must have at least one account", maxAccountId > 0);
+        assertTrue("Source must have at least one RPObject", maxObjectId > 0);
+
+        // Step 2: Import
+        Path targetFile = tmp.newFolder("dao-ext-import").toPath().resolve("migrated.mv.db");
+        H2MigrationProcess.Result importResult = H2MigrationProcess.runImport(
+                newH2Jar, exportDir, targetFile, NEW_VERSION, JDBC_USER, JDBC_PASSWORD);
+        assertTrue("Import must succeed: " + importResult, importResult.succeeded());
+
+        // Step 3: Run DAO-level extension and verify IDs advance beyond existing max
+        H2MigrationProcess.Result daoResult = H2MigrationProcess.runDaoExtend(
+                newH2Jar, targetFile, NEW_VERSION, JDBC_USER, JDBC_PASSWORD,
+                maxAccountId, maxObjectId);
+        assertTrue("DAO extension must succeed (new IDs must be > existing max).\nstdout: "
+                + daoResult.stdout + "\nstderr: " + daoResult.stderr, daoResult.succeeded());
+
+        // Parse output properties from stdout
+        java.util.Properties daoOut = new java.util.Properties();
+        try (java.io.StringReader sr = new java.io.StringReader(daoResult.stdout)) {
+            daoOut.load(sr);
+        }
+        assertEquals("DAO extension must report success", "true", daoOut.getProperty("extend.success"));
+
+        long allocAccountId = Long.parseLong(daoOut.getProperty("extend.account.id", "0"));
+        long allocObjectId = Long.parseLong(daoOut.getProperty("extend.object.id", "0"));
+        assertTrue("New account ID " + allocAccountId + " must be > existing max " + maxAccountId,
+                allocAccountId > maxAccountId);
+        assertTrue("New object ID " + allocObjectId + " must be > existing max " + maxObjectId,
+                allocObjectId > maxObjectId);
+
+        System.out.println("daoInsertAfterMigrationAllocatesNonCollidingIds: PASSED");
+        System.out.println("  Source max account id=" + maxAccountId + " -> new=" + allocAccountId);
+        System.out.println("  Source max object id=" + maxObjectId + " -> new=" + allocObjectId);
     }
 
     // ---- utilities ----

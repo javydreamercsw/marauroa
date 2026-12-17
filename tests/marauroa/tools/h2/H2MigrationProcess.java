@@ -108,6 +108,87 @@ public final class H2MigrationProcess {
         return invoke(h2JarPath, password, toolArgs);
     }
 
+    /**
+     * Runs a read-only SQL query against an H2 database in a child JVM and returns
+     * the tab-separated output lines in {@link Result#stdout}.
+     *
+     * @param h2JarPath       path to the H2 JAR for the target database
+     * @param dbFile          absolute path to the {@code .mv.db} file
+     * @param expectedVersion required driver version (e.g. "2.5.252")
+     * @param jdbcUser        JDBC user
+     * @param password        JDBC password (never logged)
+     * @param sql             SQL query to execute
+     */
+    public static Result runQuery(Path h2JarPath, Path dbFile, String expectedVersion,
+            String jdbcUser, String password, String sql) throws IOException, InterruptedException {
+        List<String> toolArgs = new ArrayList<>();
+        toolArgs.add("query");
+        toolArgs.add(dbFile.toAbsolutePath().toString());
+        toolArgs.add(expectedVersion);
+        toolArgs.add(jdbcUser);
+        toolArgs.add(sql);
+        return invoke(h2JarPath, password, toolArgs);
+    }
+
+    /**
+     * Runs the {@link H2DaoExtensionHelper} in a child JVM with the specified H2 JAR,
+     * inserting a new account+character+RPObject and verifying IDs allocate above the
+     * supplied minimums.
+     *
+     * @param h2JarPath    path to the H2 JAR for the migrated database
+     * @param dbFile       absolute path to the migrated {@code .mv.db}
+     * @param expectedVersion required driver version (e.g. "2.5.252")
+     * @param jdbcUser     JDBC user
+     * @param password     JDBC password (never logged)
+     * @param minAccountId minimum expected account ID (new ID must exceed this)
+     * @param minObjectId  minimum expected object ID (new ID must exceed this)
+     */
+    public static Result runDaoExtend(Path h2JarPath, Path dbFile, String expectedVersion,
+            String jdbcUser, String password,
+            long minAccountId, long minObjectId) throws IOException, InterruptedException {
+        String javaExe = Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+        String classpath = buildClasspath(h2JarPath.toAbsolutePath().toString());
+
+        List<String> command = new ArrayList<>();
+        command.add(javaExe);
+        command.add("-cp");
+        command.add(classpath);
+        command.add(H2DaoExtensionHelper.class.getName());
+        command.add(dbFile.toAbsolutePath().toString());
+        command.add(expectedVersion);
+        command.add(jdbcUser);
+        command.add(Long.toString(minAccountId));
+        command.add(Long.toString(minObjectId));
+
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.environment().put("H2_MIGRATION_PASSWORD", password != null ? password : "");
+        pb.redirectErrorStream(false);
+
+        Process process = pb.start();
+        ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
+        ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
+        Thread stdoutReader = new Thread(() -> {
+            try { process.getInputStream().transferTo(stdoutBuf); } catch (IOException ignored) {}
+        });
+        Thread stderrReader = new Thread(() -> {
+            try { process.getErrorStream().transferTo(stderrBuf); } catch (IOException ignored) {}
+        });
+        stdoutReader.start();
+        stderrReader.start();
+
+        boolean finished = process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        if (!finished) {
+            process.destroyForcibly();
+            throw new IOException("DAO extend child JVM timed out after " + TIMEOUT_SECONDS + " seconds");
+        }
+        stdoutReader.join(5000);
+        stderrReader.join(5000);
+
+        return new Result(process.exitValue(),
+                stdoutBuf.toString(StandardCharsets.UTF_8),
+                stderrBuf.toString(StandardCharsets.UTF_8));
+    }
+
     // ---- private ----
 
     private static Result invoke(Path h2JarPath, String password, List<String> toolArgs)

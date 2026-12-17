@@ -149,6 +149,16 @@ public final class H2MigrationManifest {
                     + "\nExtra:   " + extra);
         }
 
+        // QUALITY-4: require at least one table's data to have been captured
+        long coveredTables = actual.stream()
+                .filter(t -> source.getProperty("data." + t + ".count") != null
+                        || source.getProperty("data." + t + ".digest") != null)
+                .count();
+        if (coveredTables == 0) {
+            throw new AssertionError(
+                    "Source capture properties contain no data counts or digests — cannot verify data preservation");
+        }
+
         // Row counts and data digests
         List<String> countMismatches = new ArrayList<>();
         List<String> digestMismatches = new ArrayList<>();
@@ -189,6 +199,36 @@ public final class H2MigrationManifest {
         }
         if (!idMismatches.isEmpty()) {
             throw new AssertionError("Max ID mismatches: " + idMismatches);
+        }
+
+        // GAP-3: Sequence / identity state comparison
+        // For H2 2.x targets: IDENTITY_BASE must equal max_id + 1 for each identity column.
+        // This verifies sequences were not reset below existing data by the migration.
+        String migratedVer = detectNumericVersion(migrated);
+        if (migratedVer.startsWith("2.")) {
+            Map<String, Long> identityBases = captureIdentityBases(migrated);
+            List<String> seqMismatches = new ArrayList<>();
+            for (Map.Entry<String, Long> entry : identityBases.entrySet()) {
+                String table = entry.getKey();
+                long identityBase = entry.getValue(); // next to allocate
+                String maxIdKey = "maxid." + table;
+                String maxIdStr = source.getProperty(maxIdKey);
+                if (maxIdStr != null) {
+                    long expectedBase = Long.parseLong(maxIdStr) + 1;
+                    if (identityBase != expectedBase) {
+                        seqMismatches.add(table + ": expected identity_base=" + expectedBase
+                                + " (max_id=" + maxIdStr + "+1) but got=" + identityBase);
+                    }
+                }
+            }
+            if (!seqMismatches.isEmpty()) {
+                throw new AssertionError("Sequence / identity state mismatches after migration: "
+                        + seqMismatches);
+            }
+            if (identityBases.isEmpty() && !idMismatches.isEmpty()) {
+                throw new AssertionError(
+                        "No identity columns found in migrated DB — sequence state cannot be verified");
+            }
         }
     }
 
@@ -294,8 +334,9 @@ public final class H2MigrationManifest {
     }
 
     /**
-     * Returns true for integer numeric SQL types whose display size differs between
-     * H2 1.4.198 and 2.5.252 without affecting application semantics.
+     * Returns true for integer numeric SQL types (INTEGER, BIGINT, SMALLINT, TINYINT)
+     * whose display size differs between H2 1.4.198 and H2 2.5.252 without affecting
+     * application semantics (e.g. INTEGER: size=10 in 1.4.198 vs size=32 in 2.5.252).
      */
     private static boolean isIntegerNumericType(int sqlType) {
         return sqlType == Types.INTEGER || sqlType == Types.BIGINT
@@ -436,27 +477,62 @@ public final class H2MigrationManifest {
         return value.getClass().getName() + ":" + value.toString();
     }
 
+    /**
+     * Captures sequence / identity state in a version-aware way.
+     *
+     * <ul>
+     *   <li>H2 1.x: reads {@code CURRENT_VALUE} (last allocated) from
+     *       {@code INFORMATION_SCHEMA.SEQUENCES WHERE SEQUENCE_SCHEMA='PUBLIC'}.
+     *       Keyed by sequence name.</li>
+     *   <li>H2 2.x: reads {@code IDENTITY_BASE} (next to allocate) from
+     *       {@code INFORMATION_SCHEMA.COLUMNS WHERE IS_IDENTITY='YES'}.
+     *       Keyed by {@code TABLE_NAME.COLUMN_NAME}; value = {@code IDENTITY_BASE - 1}
+     *       so both versions return the last-allocated equivalent.</li>
+     * </ul>
+     */
     private static Map<String, Long> captureSequences(Connection connection) throws SQLException {
         Map<String, Long> result = new LinkedHashMap<>();
-        // Try INFORMATION_SCHEMA.SEQUENCES - works in both H2 1.4.198 and 2.5.252
-        // Column names differ between versions; try both
-        try (Statement stmt = connection.createStatement()) {
-            // H2 1.4.198 uses CURRENT_VALUE; H2 2.5.252 uses BASE_VALUE
-            try (ResultSet rs = stmt.executeQuery(
-                    "SELECT SEQUENCE_NAME, CURRENT_VALUE FROM INFORMATION_SCHEMA.SEQUENCES"
-                    + " WHERE SEQUENCE_SCHEMA='PUBLIC'")) {
+        String version = detectNumericVersion(connection);
+        if (version.startsWith("1.")) {
+            // H2 1.x: INFORMATION_SCHEMA.SEQUENCES has CURRENT_VALUE = last allocated
+            try (Statement stmt = connection.createStatement();
+                 ResultSet rs = stmt.executeQuery(
+                        "SELECT SEQUENCE_NAME, CURRENT_VALUE FROM INFORMATION_SCHEMA.SEQUENCES"
+                        + " WHERE SEQUENCE_SCHEMA='PUBLIC'")) {
                 while (rs.next()) {
                     result.put(rs.getString(1), rs.getLong(2));
                 }
-            } catch (SQLException e) {
-                // Try alternative column name for newer H2
-                try (ResultSet rs = stmt.executeQuery(
-                        "SELECT SEQUENCE_NAME, BASE_VALUE FROM INFORMATION_SCHEMA.SEQUENCES"
-                        + " WHERE SEQUENCE_SCHEMA='PUBLIC'")) {
-                    while (rs.next()) {
-                        result.put(rs.getString(1), rs.getLong(2));
-                    }
+            }
+        } else {
+            // H2 2.x: identity columns tracked via INFORMATION_SCHEMA.COLUMNS.IDENTITY_BASE
+            // IDENTITY_BASE = next value to allocate; subtract 1 to get last-allocated equivalent
+            try (Statement stmt = connection.createStatement();
+                 ResultSet rs = stmt.executeQuery(
+                        "SELECT TABLE_NAME, COLUMN_NAME, IDENTITY_BASE"
+                        + " FROM INFORMATION_SCHEMA.COLUMNS"
+                        + " WHERE TABLE_SCHEMA='PUBLIC' AND IS_IDENTITY='YES'")) {
+                while (rs.next()) {
+                    String key = rs.getString(1) + "." + rs.getString(2);
+                    long identityBase = rs.getLong(3);
+                    result.put(key, identityBase - 1); // last-allocated equivalent
                 }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Returns identity bases for all identity columns in a H2 2.x database.
+     * Key = TABLE_NAME, value = IDENTITY_BASE (next value to allocate).
+     */
+    static Map<String, Long> captureIdentityBases(Connection connection) throws SQLException {
+        Map<String, Long> result = new LinkedHashMap<>();
+        try (Statement stmt = connection.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                    "SELECT TABLE_NAME, IDENTITY_BASE FROM INFORMATION_SCHEMA.COLUMNS"
+                    + " WHERE TABLE_SCHEMA='PUBLIC' AND IS_IDENTITY='YES'")) {
+            while (rs.next()) {
+                result.put(rs.getString(1).toUpperCase(Locale.ROOT), rs.getLong(2));
             }
         }
         return result;

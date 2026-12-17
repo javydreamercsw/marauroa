@@ -67,6 +67,7 @@ public final class H2LegacyMigration {
             rc = switch (args[0]) {
                 case "export" -> runExport(Arrays.copyOfRange(args, 1, args.length));
                 case "import" -> runImport(Arrays.copyOfRange(args, 1, args.length));
+                case "query" -> runQuery(Arrays.copyOfRange(args, 1, args.length));
                 default -> {
                     System.err.println("Unknown command: " + args[0]);
                     yield 2;
@@ -107,7 +108,13 @@ public final class H2LegacyMigration {
             return 1;
         }
 
-        // --- Output directory validation ---
+        // --- Output directory validation: parent must exist, dir itself must be new ---
+        Path outputParent = outputDir.getParent();
+        if (outputParent == null || !Files.isDirectory(outputParent)) {
+            System.err.println("ERROR: Output directory's parent does not exist: "
+                    + outputParent + " (create the parent first)");
+            return 1;
+        }
         if (Files.exists(outputDir)) {
             try (Stream<Path> entries = Files.list(outputDir)) {
                 if (entries.findFirst().isPresent()) {
@@ -116,7 +123,8 @@ public final class H2LegacyMigration {
                 }
             }
         } else {
-            Files.createDirectories(outputDir);
+            // Parent exists; create only the final component (not parents)
+            Files.createDirectory(outputDir);
         }
 
         // --- Source and output must not share the same directory ---
@@ -180,6 +188,10 @@ public final class H2LegacyMigration {
             System.out.println("Exporting SQL dump via Script.process...");
             invokeScriptProcess(conn, scriptFile.toString());
         }
+
+        // QUALITY-1: restrict script.sql immediately after creation
+        // script.sql contains all application rows including credentials and cannot be world-readable
+        restrictToOwner(scriptFile);
 
         // Verify source file unchanged
         String sourceHashAfter = sha256(source);
@@ -338,6 +350,75 @@ public final class H2LegacyMigration {
 
         System.out.println("Import complete: " + target);
         System.out.println("  Report: " + reportFile);
+        return 0;
+    }
+
+    // ---- query command ----
+
+    /**
+     * Runs a read-only SQL query against an H2 database and prints results to stdout
+     * as tab-separated values, one row per line. Intended for test verification only.
+     *
+     * <p>Usage: {@code query <db.mv.db> <expected-version> <user> <sql>}
+     */
+    private static int runQuery(String[] args) throws Exception {
+        if (args.length < 4) {
+            System.err.println("Usage: query <db.mv.db> <expected-version> <user> <sql>");
+            return 2;
+        }
+        Path dbFile = Paths.get(args[0]).toAbsolutePath().normalize();
+        String expectedVersion = args[1];
+        String user = args[2];
+        String sql = args[3];
+
+        if (!dbFile.toString().endsWith(".mv.db")) {
+            System.err.println("ERROR: DB file must be an H2 MVStore file (.mv.db): " + dbFile);
+            return 1;
+        }
+        if (!Files.isRegularFile(dbFile)) {
+            System.err.println("ERROR: DB file does not exist: " + dbFile);
+            return 1;
+        }
+
+        String urlBase = dbFile.toString();
+        urlBase = urlBase.substring(0, urlBase.length() - 6);
+        String jdbcUrl = "jdbc:h2:file:" + urlBase + ";DB_CLOSE_ON_EXIT=FALSE";
+        String password = getPassword();
+
+        Class.forName("org.h2.Driver");
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, user, password)) {
+            String actualVersion = H2MigrationManifest.detectNumericVersion(conn);
+            if (!actualVersion.equals(expectedVersion)) {
+                System.err.println("ERROR: Driver version mismatch: expected="
+                        + expectedVersion + " actual=" + actualVersion);
+                return 1;
+            }
+            try (Statement stmt = conn.createStatement();
+                 java.sql.ResultSet rs = stmt.executeQuery(sql)) {
+                java.sql.ResultSetMetaData meta = rs.getMetaData();
+                int cols = meta.getColumnCount();
+                while (rs.next()) {
+                    StringBuilder row = new StringBuilder();
+                    for (int i = 1; i <= cols; i++) {
+                        if (i > 1) row.append('\t');
+                        Object v = rs.getObject(i);
+                        if (v == null) {
+                            row.append("null");
+                        } else if (v instanceof byte[]) {
+                            row.append(((byte[]) v).length);
+                        } else if (v instanceof java.sql.Blob) {
+                            java.sql.Blob b = (java.sql.Blob) v;
+                            long len = b.length();
+                            b.free();
+                            row.append(len);
+                        } else {
+                            row.append(v.toString());
+                        }
+                    }
+                    System.out.println(row);
+                }
+            }
+        }
         return 0;
     }
 
