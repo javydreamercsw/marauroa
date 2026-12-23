@@ -5,6 +5,26 @@
     <artifactId>Marauroa</artifactId>
     <version>3.9.8</version>
     <packaging>jar</packaging>
+    <name>Marauroa</name>
+    <description>Arianne's multiplayer online engine for client-server communication and database persistence.</description>
+    <url>https://arianne-project.org</url>
+    <licenses>
+        <license>
+            <name>GPL-2.0-or-later</name>
+            <url>https://www.gnu.org/licenses/old-licenses/gpl-2.0.html</url>
+        </license>
+    </licenses>
+    <developers>
+        <developer>
+            <name>Arianne Project</name>
+            <url>https://arianne-project.org</url>
+        </developer>
+    </developers>
+    <scm>
+        <url>https://github.com/javydreamercsw/marauroa</url>
+        <connection>scm:git:https://github.com/javydreamercsw/marauroa.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/javydreamercsw/marauroa.git</developerConnection>
+    </scm>
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>21</maven.compiler.release>
